@@ -145,6 +145,7 @@ def build_payload(doc, device_setup):
     customer_pin = get_customer_pin(doc)
     invoice_items = get_invoice_items(doc.name)
     default_tax = get_default_invoice_tax(doc.name)
+    prices_include_tax = invoice_prices_include_tax(doc.name)
 
     vat_values = initialize_vat_values()
     items = []
@@ -159,7 +160,7 @@ def build_payload(doc, device_setup):
             tax_title, tax_rate = default_tax
 
         new_item, taxable_amount, tax_amount, category, assumed = calculate_tax(
-            item, tax_title, tax_rate)
+            item, tax_title, tax_rate, prices_include_tax)
 
         if adjustment:
             new_item = encode_declared_adjustment_line(new_item, item)
@@ -257,7 +258,8 @@ def get_invoice_items(invoice):
     optional = "".join("sii.{0}, ".format(c) for c in get_optional_item_columns())
     query = """
         SELECT sii.name, sii.item_code, sii.item_name, sii.rate, sii.base_rate, sii.base_amount,
-        sii.base_net_rate, sii.base_net_amount, sii.qty, sii.item_tax_template, {optional}
+        sii.base_net_rate, sii.base_net_amount, sii.qty, sii.item_tax_template,
+        sii.base_price_list_rate, {optional}
         it_template.title AS tax_title, it_template_detail.tax_rate AS tax_rate
         FROM `tabSales Invoice Item` sii
         LEFT JOIN `tabItem Tax Template` it_template ON it_template.name = sii.item_tax_template
@@ -286,6 +288,39 @@ def get_default_invoice_tax(invoice):
     row = rows[0]
     title = (row.description or row.account_head or "").strip()
     return title, row.rate or 0
+
+
+def invoice_prices_include_tax(invoice):
+    """Whether the invoice's price list rates already include VAT (an inclusive tax row)."""
+    return bool(frappe.db.exists(
+        "Sales Taxes and Charges",
+        {"parenttype": "Sales Invoice", "parent": invoice, "included_in_print_rate": 1},
+    ))
+
+
+def declare_discount(unit_price, qty, price_list_rate, tax_value, prices_include_tax):
+    """
+    The undiscounted unit price and the line's discount, as TIMS should show them.
+
+    unit_price is what the customer actually pays per unit, VAT included, after
+    every discount: one typed on the line and the line's share of one on the whole
+    invoice, since base_net_rate carries both. The price list rate is the price
+    before them. Declaring that as unitPrice and the gap as discount puts the
+    discount on the fiscal receipt while unitPrice x qty - discount, and so the VAT,
+    stay exactly what was declared before.
+
+    Returns (unit_price, discount). With no price list rate, or one not above the
+    price paid (a markup, or a manual rate), the line is declared as before.
+    """
+    list_price = float(price_list_rate or 0)
+    if not prices_include_tax:
+        list_price *= tax_value
+    list_price = round(list_price, 2)
+
+    if list_price <= unit_price:
+        return unit_price, 0.0
+
+    return list_price, round((list_price - unit_price) * abs(float(qty)), 2)
 
 
 def initialize_vat_values():
@@ -336,7 +371,7 @@ TAX_TYPE_CODES = {
 ASSUMED_CATEGORY, ASSUMED_RATE = "16", 16.0
 
 
-def calculate_tax(item, tax_title, tax_rate):
+def calculate_tax(item, tax_title, tax_rate, prices_include_tax=False):
     category, rate = classify_tax(tax_title, tax_rate)
     assumed = category is None
     if assumed:
@@ -351,7 +386,8 @@ def calculate_tax(item, tax_title, tax_rate):
     base_net_rate = float(item.base_net_rate or 0)
 
     unit_price = round(base_net_rate * tax_value, 2)
-    discount = 0.0
+    unit_price, discount = declare_discount(
+        unit_price, qty, item.get("base_price_list_rate"), tax_value, prices_include_tax)
 
     product_code = get_hs_code(item.item_code, category)
 
@@ -364,7 +400,9 @@ def calculate_tax(item, tax_title, tax_rate):
         "taxtype": TAX_TYPE_CODES.get(category, category),
     }
 
-    taxable_amount = base_net_rate * qty - discount
+    # The discount only re-expresses the same line: the taxable amount is still
+    # what the customer pays, before VAT.
+    taxable_amount = base_net_rate * qty
     tax_amount = taxable_amount * (rate / 100)
 
     return new_item, taxable_amount, tax_amount, category, assumed
